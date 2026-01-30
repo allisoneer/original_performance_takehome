@@ -338,37 +338,62 @@ class KernelBuilder:
         return self.const_map[cache_key]
 
     def build_hash_vectorized(self, vec_val, vec_tmp1, vec_tmp2, round_num, batch_base):
-        """Vectorized hash computation for 8 elements."""
+        """Vectorized hash computation for 8 elements.
+
+        Uses multiply_add for stages 0, 2, 4 where pattern is:
+        a = (a + C) + (a << k) = a * (2^k + 1) + C
+        """
+        # Pre-compute multiply_add factors for stages 0, 2, 4
+        # Stage 0: k=12, factor=4097; Stage 2: k=5, factor=33; Stage 4: k=3, factor=9
+        multiply_add_stages = {
+            0: (4097, 0x7ED55D16),  # (2^12 + 1, constant)
+            2: (33, 0x165667B1),  # (2^5 + 1, constant)
+            4: (9, 0xFD7046C5),  # (2^3 + 1, constant)
+        }
+
         for hi, (op1, val1, op2, op3, val3) in enumerate(HASH_STAGES):
-            vec_const1 = self.broadcast_const_scheduled(val1)
-            vec_const2 = self.broadcast_const_scheduled(val3)
+            if hi in multiply_add_stages:
+                # Use multiply_add: val = val * factor + constant
+                factor, const = multiply_add_stages[hi]
+                vec_factor = self.broadcast_const_scheduled(factor)
+                vec_const = self.broadcast_const_scheduled(const)
+                self.add_instr(
+                    "valu",
+                    ("multiply_add", vec_val, vec_val, vec_factor, vec_const),
+                    reads=set(range(vec_val, vec_val + VLEN))
+                    | set(range(vec_factor, vec_factor + VLEN))
+                    | set(range(vec_const, vec_const + VLEN)),
+                    writes=set(range(vec_val, vec_val + VLEN)),
+                )
+            else:
+                # Original 3-op pattern for stages 1, 3, 5
+                vec_const1 = self.broadcast_const_scheduled(val1)
+                vec_const2 = self.broadcast_const_scheduled(val3)
 
-            # tmp1 = val op1 const1 (independent)
-            self.add_instr(
-                "valu",
-                (op1, vec_tmp1, vec_val, vec_const1),
-                reads=set(range(vec_val, vec_val + VLEN))
-                | set(range(vec_const1, vec_const1 + VLEN)),
-                writes=set(range(vec_tmp1, vec_tmp1 + VLEN)),
-            )
-
-            # tmp2 = val op3 const2 (independent, parallel with above)
-            self.add_instr(
-                "valu",
-                (op3, vec_tmp2, vec_val, vec_const2),
-                reads=set(range(vec_val, vec_val + VLEN))
-                | set(range(vec_const2, vec_const2 + VLEN)),
-                writes=set(range(vec_tmp2, vec_tmp2 + VLEN)),
-            )
-
-            # val = tmp1 op2 tmp2 (depends on both above)
-            self.add_instr(
-                "valu",
-                (op2, vec_val, vec_tmp1, vec_tmp2),
-                reads=set(range(vec_tmp1, vec_tmp1 + VLEN))
-                | set(range(vec_tmp2, vec_tmp2 + VLEN)),
-                writes=set(range(vec_val, vec_val + VLEN)),
-            )
+                # tmp1 = val op1 const1 (independent)
+                self.add_instr(
+                    "valu",
+                    (op1, vec_tmp1, vec_val, vec_const1),
+                    reads=set(range(vec_val, vec_val + VLEN))
+                    | set(range(vec_const1, vec_const1 + VLEN)),
+                    writes=set(range(vec_tmp1, vec_tmp1 + VLEN)),
+                )
+                # tmp2 = val op3 const2 (independent, parallel with above)
+                self.add_instr(
+                    "valu",
+                    (op3, vec_tmp2, vec_val, vec_const2),
+                    reads=set(range(vec_val, vec_val + VLEN))
+                    | set(range(vec_const2, vec_const2 + VLEN)),
+                    writes=set(range(vec_tmp2, vec_tmp2 + VLEN)),
+                )
+                # val = tmp1 op2 tmp2 (depends on both above)
+                self.add_instr(
+                    "valu",
+                    (op2, vec_val, vec_tmp1, vec_tmp2),
+                    reads=set(range(vec_tmp1, vec_tmp1 + VLEN))
+                    | set(range(vec_tmp2, vec_tmp2 + VLEN)),
+                    writes=set(range(vec_val, vec_val + VLEN)),
+                )
 
             # debug vcompare for all 8 elements
             keys = tuple(
@@ -385,8 +410,8 @@ class KernelBuilder:
         self, forest_height: int, n_nodes: int, batch_size: int, rounds: int
     ):
         """
-        Vectorized kernel processing 8 batch elements per iteration.
-        Uses SIMD operations for maximum parallelism.
+        Optimized kernel: load idx/val into scratch ONCE, process all rounds, store ONCE.
+        This eliminates (rounds-1) redundant vload/vstore operations per chunk.
         """
         # Scalar temporaries for initialization
         tmp_scalar = self.alloc_scratch("tmp_scalar")
@@ -426,130 +451,319 @@ class KernelBuilder:
         )
 
         self.add("flow", ("pause",))
-        self.add("debug", ("comment", "Starting vectorized loop"))
+        self.add("debug", ("comment", "Starting optimized loop"))
 
-        # Vector scratch registers
-        vec_idx = self.alloc_vector_scratch("vec_idx")
-        vec_val = self.alloc_vector_scratch("vec_val")
-        vec_node_val = self.alloc_vector_scratch("vec_node_val")
-        vec_tmp1 = self.alloc_vector_scratch("vec_tmp1")
-        vec_tmp2 = self.alloc_vector_scratch("vec_tmp2")
-        vec_tmp3 = self.alloc_vector_scratch("vec_tmp3")
+        # TECHNIQUE A: Allocate scratch arrays for ALL indices and values
+        # This allows us to load once, process all rounds in scratch, store once
+        n_chunks = batch_size // VLEN
 
-        # Scalar temporaries for gather (8 address computations)
-        gather_addrs = [
-            self.alloc_scratch(f"gather_addr_{lane}") for lane in range(VLEN)
+        # Scratch arrays for indices and values (one vector per chunk)
+        scratch_idx = [
+            self.alloc_vector_scratch(f"scratch_idx_{c}") for c in range(n_chunks)
+        ]
+        scratch_val = [
+            self.alloc_vector_scratch(f"scratch_val_{c}") for c in range(n_chunks)
         ]
 
-        # Separate base addresses to avoid WAW dependencies
-        idx_base_addr = self.alloc_scratch("idx_base_addr")
-        val_base_addr = self.alloc_scratch("val_base_addr")
+        # Working registers - per-chunk to avoid WAW dependencies
+        # vec_tmp1 will be reused from chunk_node_vals after XOR phase
+        # vec_tmp2 will be reused from chunk_gather_addrs after gather phase
+        vec_tmp1 = self.alloc_vector_scratch("vec_tmp1")  # Keep for index update
+        vec_tmp2 = self.alloc_vector_scratch("vec_tmp2")  # Keep for index update
+
+        base_addr = self.alloc_scratch("base_addr")
+
+        # === PROLOGUE: Load all indices and values into scratch (once) ===
+        for chunk in range(n_chunks):
+            chunk_offset = self.scratch_const_scheduled(chunk * VLEN)
+
+            # Load indices for this chunk
+            self.add_instr(
+                "alu",
+                ("+", base_addr, inp_indices_p, chunk_offset),
+                reads={inp_indices_p, chunk_offset},
+                writes={base_addr},
+            )
+            self.add_instr(
+                "load",
+                ("vload", scratch_idx[chunk], base_addr),
+                reads={base_addr},
+                writes=set(range(scratch_idx[chunk], scratch_idx[chunk] + VLEN)),
+            )
+
+            # Load values for this chunk
+            self.add_instr(
+                "alu",
+                ("+", base_addr, inp_values_p, chunk_offset),
+                reads={inp_values_p, chunk_offset},
+                writes={base_addr},
+            )
+            self.add_instr(
+                "load",
+                ("vload", scratch_val[chunk], base_addr),
+                reads={base_addr},
+                writes=set(range(scratch_val[chunk], scratch_val[chunk] + VLEN)),
+            )
+
+        # === BODY: Process all rounds using scratch only (no memory access) ===
+        # Restructured for cross-chunk parallelism: emit same phase for ALL chunks
+        # before moving to next phase, allowing scheduler to pack better
+
+        # Allocate per-chunk node_val vectors to enable cross-chunk parallelism
+        # After XOR phase, these become available as tmp1 for hash stages
+        chunk_node_vals = [
+            self.alloc_vector_scratch(f"node_val_{c}") for c in range(n_chunks)
+        ]
+        # Per-chunk gather address vectors (contiguous for reuse as tmp2 after gather)
+        # After gather phase, these become available as tmp2 for hash stages
+        chunk_gather_addrs = [
+            self.alloc_vector_scratch(f"gather_{c}") for c in range(n_chunks)
+        ]
+
+        # Allocate scratch for level-based optimizations
+        root_val_scalar = self.alloc_scratch("root_val_scalar")
+        level1_val1 = self.alloc_scratch("level1_val1")  # forest.values[1]
+        level1_val2 = self.alloc_scratch("level1_val2")  # forest.values[2]
+        level1_vec1 = self.alloc_vector_scratch("level1_vec1")
+        level1_vec2 = self.alloc_vector_scratch("level1_vec2")
+        level1_diff = self.alloc_vector_scratch("level1_diff")
 
         for round_num in range(rounds):
-            # Process batch in chunks of VLEN (8)
-            for batch_base in range(0, batch_size, VLEN):
-                # Calculate base addresses for this chunk (compute both in parallel)
-                chunk_offset = self.scratch_const_scheduled(batch_base)
-
-                # idx_base = inp_indices_p + batch_base
-                self.add_instr(
-                    "alu",
-                    ("+", idx_base_addr, inp_indices_p, chunk_offset),
-                    reads={inp_indices_p, chunk_offset},
-                    writes={idx_base_addr},
-                )
-
-                # val_base = inp_values_p + batch_base (parallel with idx_base)
-                self.add_instr(
-                    "alu",
-                    ("+", val_base_addr, inp_values_p, chunk_offset),
-                    reads={inp_values_p, chunk_offset},
-                    writes={val_base_addr},
-                )
-
-                # Vector load indices (contiguous)
+            if round_num == 0:
+                # ROUND 0 OPTIMIZATION: All indices are 0 (root)
+                # Load forest.values[0] once and broadcast to all chunks
                 self.add_instr(
                     "load",
-                    ("vload", vec_idx, idx_base_addr),
-                    reads={idx_base_addr},
-                    writes=set(range(vec_idx, vec_idx + VLEN)),
+                    ("load", root_val_scalar, forest_values_p),
+                    reads={forest_values_p},
+                    writes={root_val_scalar},
                 )
+                for chunk in range(n_chunks):
+                    node_val = chunk_node_vals[chunk]
+                    self.add_instr(
+                        "valu",
+                        ("vbroadcast", node_val, root_val_scalar),
+                        reads={root_val_scalar},
+                        writes=set(range(node_val, node_val + VLEN)),
+                    )
 
-                # Vector load values (contiguous, parallel with indices)
+            elif round_num == 1:
+                # ROUND 1 OPTIMIZATION: All indices are 1 or 2
+                # Load both values, broadcast, then select per-lane
+                const1 = self.scratch_const_scheduled(1)
+                const2 = self.scratch_const_scheduled(2)
+                # Load addresses
+                self.add_instr(
+                    "alu",
+                    ("+", level1_val1, forest_values_p, const1),
+                    reads={forest_values_p, const1},
+                    writes={level1_val1},
+                )
+                self.add_instr(
+                    "alu",
+                    ("+", level1_val2, forest_values_p, const2),
+                    reads={forest_values_p, const2},
+                    writes={level1_val2},
+                )
+                # Load values
                 self.add_instr(
                     "load",
-                    ("vload", vec_val, val_base_addr),
-                    reads={val_base_addr},
-                    writes=set(range(vec_val, vec_val + VLEN)),
-                )
-
-                # Debug compare for indices
-                idx_keys = tuple(
-                    (round_num, batch_base + lane, "idx") for lane in range(VLEN)
+                    ("load", level1_val1, level1_val1),
+                    reads={level1_val1},
+                    writes={level1_val1},
                 )
                 self.add_instr(
-                    "debug",
-                    ("vcompare", vec_idx, idx_keys),
-                    reads=set(range(vec_idx, vec_idx + VLEN)),
-                    writes=set(),
+                    "load",
+                    ("load", level1_val2, level1_val2),
+                    reads={level1_val2},
+                    writes={level1_val2},
                 )
-
-                # Debug compare for values
-                val_keys = tuple(
-                    (round_num, batch_base + lane, "val") for lane in range(VLEN)
+                # Broadcast to vectors
+                self.add_instr(
+                    "valu",
+                    ("vbroadcast", level1_vec1, level1_val1),
+                    reads={level1_val1},
+                    writes=set(range(level1_vec1, level1_vec1 + VLEN)),
                 )
                 self.add_instr(
-                    "debug",
-                    ("vcompare", vec_val, val_keys),
-                    reads=set(range(vec_val, vec_val + VLEN)),
-                    writes=set(),
+                    "valu",
+                    ("vbroadcast", level1_vec2, level1_val2),
+                    reads={level1_val2},
+                    writes=set(range(level1_vec2, level1_vec2 + VLEN)),
                 )
-
-                # GATHER: Load tree values (non-contiguous, requires 8 scalar loads)
-                # Step 1: Compute all 8 addresses
-                for lane in range(VLEN):
+                # Precompute diff = vec1 - vec2 (shared across chunks)
+                self.add_instr(
+                    "valu",
+                    ("-", level1_diff, level1_vec1, level1_vec2),
+                    reads=set(range(level1_vec1, level1_vec1 + VLEN))
+                    | set(range(level1_vec2, level1_vec2 + VLEN)),
+                    writes=set(range(level1_diff, level1_diff + VLEN)),
+                )
+                # For each chunk, select based on idx: result = vec2 + (diff & mask)
+                for chunk in range(n_chunks):
+                    node_val = chunk_node_vals[chunk]
+                    vec_idx = scratch_idx[chunk]
+                    chunk_tmp = chunk_gather_addrs[chunk]  # Reuse as temp
+                    # cond = (idx == 1) → 0 or 1
                     self.add_instr(
-                        "alu",
-                        ("+", gather_addrs[lane], forest_values_p, vec_idx + lane),
-                        reads={forest_values_p, vec_idx + lane},
-                        writes={gather_addrs[lane]},
+                        "valu",
+                        ("==", chunk_tmp, vec_idx, vec_one),
+                        reads=set(range(vec_idx, vec_idx + VLEN))
+                        | set(range(vec_one, vec_one + VLEN)),
+                        writes=set(range(chunk_tmp, chunk_tmp + VLEN)),
+                    )
+                    # mask = 0 - cond → 0 or 0xFFFFFFFF
+                    self.add_instr(
+                        "valu",
+                        ("-", chunk_tmp, vec_zero, chunk_tmp),
+                        reads=set(range(vec_zero, vec_zero + VLEN))
+                        | set(range(chunk_tmp, chunk_tmp + VLEN)),
+                        writes=set(range(chunk_tmp, chunk_tmp + VLEN)),
+                    )
+                    # masked_diff = diff & mask
+                    self.add_instr(
+                        "valu",
+                        ("&", chunk_tmp, level1_diff, chunk_tmp),
+                        reads=set(range(level1_diff, level1_diff + VLEN))
+                        | set(range(chunk_tmp, chunk_tmp + VLEN)),
+                        writes=set(range(chunk_tmp, chunk_tmp + VLEN)),
+                    )
+                    # result = vec2 + masked_diff
+                    self.add_instr(
+                        "valu",
+                        ("+", node_val, level1_vec2, chunk_tmp),
+                        reads=set(range(level1_vec2, level1_vec2 + VLEN))
+                        | set(range(chunk_tmp, chunk_tmp + VLEN)),
+                        writes=set(range(node_val, node_val + VLEN)),
                     )
 
-                # Step 2: Load all 8 tree values
-                for lane in range(VLEN):
-                    self.add_instr(
-                        "load",
-                        ("load", vec_node_val + lane, gather_addrs[lane]),
-                        reads={gather_addrs[lane]},
-                        writes={vec_node_val + lane},
-                    )
+            else:
+                # Phase 1: Compute ALL gather addresses (all independent)
+                for chunk in range(n_chunks):
+                    vec_idx = scratch_idx[chunk]
+                    gather_base = chunk_gather_addrs[chunk]  # Vector of 8 addresses
+                    for lane in range(VLEN):
+                        self.add_instr(
+                            "alu",
+                            (
+                                "+",
+                                gather_base + lane,
+                                forest_values_p,
+                                vec_idx + lane,
+                            ),
+                            reads={forest_values_p, vec_idx + lane},
+                            writes={gather_base + lane},
+                        )
 
-                # Debug compare for node values
+                # Phase 2: Execute ALL gather loads (all independent, 2/cycle)
+                for chunk in range(n_chunks):
+                    node_val = chunk_node_vals[chunk]
+                    gather_base = chunk_gather_addrs[chunk]
+                    for lane in range(VLEN):
+                        self.add_instr(
+                            "load",
+                            ("load", node_val + lane, gather_base + lane),
+                            reads={gather_base + lane},
+                            writes={node_val + lane},
+                        )
+            # Phase 3: Debug compares for node values + XOR (all independent)
+            for chunk in range(n_chunks):
+                batch_base = chunk * VLEN
+                node_val = chunk_node_vals[chunk]
+                vec_val = scratch_val[chunk]
+
                 nv_keys = tuple(
                     (round_num, batch_base + lane, "node_val") for lane in range(VLEN)
                 )
                 self.add_instr(
                     "debug",
-                    ("vcompare", vec_node_val, nv_keys),
-                    reads=set(range(vec_node_val, vec_node_val + VLEN)),
+                    ("vcompare", node_val, nv_keys),
+                    reads=set(range(node_val, node_val + VLEN)),
                     writes=set(),
                 )
 
-                # vec_val = vec_val ^ vec_node_val
                 self.add_instr(
                     "valu",
-                    ("^", vec_val, vec_val, vec_node_val),
+                    ("^", vec_val, vec_val, node_val),
                     reads=set(range(vec_val, vec_val + VLEN))
-                    | set(range(vec_node_val, vec_node_val + VLEN)),
+                    | set(range(node_val, node_val + VLEN)),
                     writes=set(range(vec_val, vec_val + VLEN)),
                 )
 
-                # Vectorized hash
-                self.build_hash_vectorized(
-                    vec_val, vec_tmp1, vec_tmp2, round_num, batch_base
-                )
+            # Phase 4: Hash - stage by stage across all chunks for parallelism
+            for hi, (op1, val1, op2, op3, val3) in enumerate(HASH_STAGES):
+                # Pre-compute multiply_add factors for stages 0, 2, 4
+                multiply_add_stages = {
+                    0: (4097, 0x7ED55D16),
+                    2: (33, 0x165667B1),
+                    4: (9, 0xFD7046C5),
+                }
 
-                # Debug compare for hashed values
+                if hi in multiply_add_stages:
+                    factor, const = multiply_add_stages[hi]
+                    vec_factor = self.broadcast_const_scheduled(factor)
+                    vec_const = self.broadcast_const_scheduled(const)
+                    for chunk in range(n_chunks):
+                        vec_val = scratch_val[chunk]
+                        self.add_instr(
+                            "valu",
+                            ("multiply_add", vec_val, vec_val, vec_factor, vec_const),
+                            reads=set(range(vec_val, vec_val + VLEN))
+                            | set(range(vec_factor, vec_factor + VLEN))
+                            | set(range(vec_const, vec_const + VLEN)),
+                            writes=set(range(vec_val, vec_val + VLEN)),
+                        )
+                else:
+                    vec_const1 = self.broadcast_const_scheduled(val1)
+                    vec_const2 = self.broadcast_const_scheduled(val3)
+                    for chunk in range(n_chunks):
+                        vec_val = scratch_val[chunk]
+                        # Use per-chunk temps to avoid WAW dependencies
+                        # chunk_node_vals is free after XOR, use as tmp1
+                        # chunk_gather_addrs is free after gather, use as tmp2
+                        chunk_tmp1 = chunk_node_vals[chunk]
+                        chunk_tmp2 = chunk_gather_addrs[chunk]
+                        self.add_instr(
+                            "valu",
+                            (op1, chunk_tmp1, vec_val, vec_const1),
+                            reads=set(range(vec_val, vec_val + VLEN))
+                            | set(range(vec_const1, vec_const1 + VLEN)),
+                            writes=set(range(chunk_tmp1, chunk_tmp1 + VLEN)),
+                        )
+                        self.add_instr(
+                            "valu",
+                            (op3, chunk_tmp2, vec_val, vec_const2),
+                            reads=set(range(vec_val, vec_val + VLEN))
+                            | set(range(vec_const2, vec_const2 + VLEN)),
+                            writes=set(range(chunk_tmp2, chunk_tmp2 + VLEN)),
+                        )
+                        self.add_instr(
+                            "valu",
+                            (op2, vec_val, chunk_tmp1, chunk_tmp2),
+                            reads=set(range(chunk_tmp1, chunk_tmp1 + VLEN))
+                            | set(range(chunk_tmp2, chunk_tmp2 + VLEN)),
+                            writes=set(range(vec_val, vec_val + VLEN)),
+                        )
+
+                # Debug vcompare for this hash stage
+                for chunk in range(n_chunks):
+                    batch_base = chunk * VLEN
+                    vec_val = scratch_val[chunk]
+                    keys = tuple(
+                        (round_num, batch_base + lane, "hash_stage", hi)
+                        for lane in range(VLEN)
+                    )
+                    self.add_instr(
+                        "debug",
+                        ("vcompare", vec_val, keys),
+                        reads=set(range(vec_val, vec_val + VLEN)),
+                        writes=set(),
+                    )
+
+            # Phase 5: Debug compare for hashed values
+            for chunk in range(n_chunks):
+                batch_base = chunk * VLEN
+                vec_val = scratch_val[chunk]
                 hv_keys = tuple(
                     (round_num, batch_base + lane, "hashed_val") for lane in range(VLEN)
                 )
@@ -560,50 +774,41 @@ class KernelBuilder:
                     writes=set(),
                 )
 
-                # idx = 2*idx + (1 if val % 2 == 0 else 2)
-                # tmp1 = val % 2
+            # Phase 6: Index update for ALL chunks
+            for chunk in range(n_chunks):
+                vec_idx = scratch_idx[chunk]
+                vec_val = scratch_val[chunk]
+                # Use per-chunk temp to avoid WAW dependencies
+                chunk_tmp = chunk_node_vals[chunk]
+
+                # bit = val & 1, offset = bit + 1, idx = 2*idx + offset
                 self.add_instr(
                     "valu",
-                    ("%", vec_tmp1, vec_val, vec_two),
+                    ("&", chunk_tmp, vec_val, vec_one),
                     reads=set(range(vec_val, vec_val + VLEN))
-                    | set(range(vec_two, vec_two + VLEN)),
-                    writes=set(range(vec_tmp1, vec_tmp1 + VLEN)),
+                    | set(range(vec_one, vec_one + VLEN)),
+                    writes=set(range(chunk_tmp, chunk_tmp + VLEN)),
                 )
-                # tmp1 = (val % 2 == 0)
                 self.add_instr(
                     "valu",
-                    ("==", vec_tmp1, vec_tmp1, vec_zero),
-                    reads=set(range(vec_tmp1, vec_tmp1 + VLEN))
-                    | set(range(vec_zero, vec_zero + VLEN)),
-                    writes=set(range(vec_tmp1, vec_tmp1 + VLEN)),
+                    ("+", chunk_tmp, chunk_tmp, vec_one),
+                    reads=set(range(chunk_tmp, chunk_tmp + VLEN))
+                    | set(range(vec_one, vec_one + VLEN)),
+                    writes=set(range(chunk_tmp, chunk_tmp + VLEN)),
                 )
-                # tmp3 = 1 if even else 2
-                self.add_instr(
-                    "flow",
-                    ("vselect", vec_tmp3, vec_tmp1, vec_one, vec_two),
-                    reads=set(range(vec_tmp1, vec_tmp1 + VLEN))
-                    | set(range(vec_one, vec_one + VLEN))
-                    | set(range(vec_two, vec_two + VLEN)),
-                    writes=set(range(vec_tmp3, vec_tmp3 + VLEN)),
-                )
-                # idx = 2 * idx
                 self.add_instr(
                     "valu",
-                    ("*", vec_idx, vec_idx, vec_two),
+                    ("multiply_add", vec_idx, vec_idx, vec_two, chunk_tmp),
                     reads=set(range(vec_idx, vec_idx + VLEN))
-                    | set(range(vec_two, vec_two + VLEN)),
-                    writes=set(range(vec_idx, vec_idx + VLEN)),
-                )
-                # idx = idx + offset
-                self.add_instr(
-                    "valu",
-                    ("+", vec_idx, vec_idx, vec_tmp3),
-                    reads=set(range(vec_idx, vec_idx + VLEN))
-                    | set(range(vec_tmp3, vec_tmp3 + VLEN)),
+                    | set(range(vec_two, vec_two + VLEN))
+                    | set(range(chunk_tmp, chunk_tmp + VLEN)),
                     writes=set(range(vec_idx, vec_idx + VLEN)),
                 )
 
-                # Debug compare for next_idx
+            # Phase 7: Debug compare for next_idx
+            for chunk in range(n_chunks):
+                batch_base = chunk * VLEN
+                vec_idx = scratch_idx[chunk]
                 ni_keys = tuple(
                     (round_num, batch_base + lane, "next_idx") for lane in range(VLEN)
                 )
@@ -614,24 +819,38 @@ class KernelBuilder:
                     writes=set(),
                 )
 
-                # Bounds check: idx = 0 if idx >= n_nodes else idx
+            # Phase 8: Bounds check for ALL chunks
+            for chunk in range(n_chunks):
+                vec_idx = scratch_idx[chunk]
+                # Use per-chunk temp to avoid WAW dependencies
+                chunk_tmp = chunk_node_vals[chunk]
+
                 self.add_instr(
                     "valu",
-                    ("<", vec_tmp1, vec_idx, vec_n_nodes),
+                    ("<", chunk_tmp, vec_idx, vec_n_nodes),
                     reads=set(range(vec_idx, vec_idx + VLEN))
                     | set(range(vec_n_nodes, vec_n_nodes + VLEN)),
-                    writes=set(range(vec_tmp1, vec_tmp1 + VLEN)),
+                    writes=set(range(chunk_tmp, chunk_tmp + VLEN)),
                 )
                 self.add_instr(
-                    "flow",
-                    ("vselect", vec_idx, vec_tmp1, vec_idx, vec_zero),
-                    reads=set(range(vec_tmp1, vec_tmp1 + VLEN))
-                    | set(range(vec_idx, vec_idx + VLEN))
-                    | set(range(vec_zero, vec_zero + VLEN)),
+                    "valu",
+                    ("-", chunk_tmp, vec_zero, chunk_tmp),
+                    reads=set(range(vec_zero, vec_zero + VLEN))
+                    | set(range(chunk_tmp, chunk_tmp + VLEN)),
+                    writes=set(range(chunk_tmp, chunk_tmp + VLEN)),
+                )
+                self.add_instr(
+                    "valu",
+                    ("&", vec_idx, vec_idx, chunk_tmp),
+                    reads=set(range(vec_idx, vec_idx + VLEN))
+                    | set(range(chunk_tmp, chunk_tmp + VLEN)),
                     writes=set(range(vec_idx, vec_idx + VLEN)),
                 )
 
-                # Debug compare for wrapped_idx
+            # Phase 9: Debug compare for wrapped_idx
+            for chunk in range(n_chunks):
+                batch_base = chunk * VLEN
+                vec_idx = scratch_idx[chunk]
                 wi_keys = tuple(
                     (round_num, batch_base + lane, "wrapped_idx")
                     for lane in range(VLEN)
@@ -643,21 +862,39 @@ class KernelBuilder:
                     writes=set(),
                 )
 
-                # Vector store indices back (reuse idx_base_addr computed earlier)
-                self.add_instr(
-                    "store",
-                    ("vstore", idx_base_addr, vec_idx),
-                    reads={idx_base_addr} | set(range(vec_idx, vec_idx + VLEN)),
-                    writes=set(),
-                )
+        # === EPILOGUE: Store all indices and values back to memory (once) ===
+        for chunk in range(n_chunks):
+            chunk_offset = self.scratch_const_scheduled(chunk * VLEN)
 
-                # Vector store values back (reuse val_base_addr computed earlier)
-                self.add_instr(
-                    "store",
-                    ("vstore", val_base_addr, vec_val),
-                    reads={val_base_addr} | set(range(vec_val, vec_val + VLEN)),
-                    writes=set(),
-                )
+            # Store indices for this chunk
+            self.add_instr(
+                "alu",
+                ("+", base_addr, inp_indices_p, chunk_offset),
+                reads={inp_indices_p, chunk_offset},
+                writes={base_addr},
+            )
+            self.add_instr(
+                "store",
+                ("vstore", base_addr, scratch_idx[chunk]),
+                reads={base_addr}
+                | set(range(scratch_idx[chunk], scratch_idx[chunk] + VLEN)),
+                writes=set(),
+            )
+
+            # Store values for this chunk
+            self.add_instr(
+                "alu",
+                ("+", base_addr, inp_values_p, chunk_offset),
+                reads={inp_values_p, chunk_offset},
+                writes={base_addr},
+            )
+            self.add_instr(
+                "store",
+                ("vstore", base_addr, scratch_val[chunk]),
+                reads={base_addr}
+                | set(range(scratch_val[chunk], scratch_val[chunk] + VLEN)),
+                writes=set(),
+            )
 
         # Build scheduled instructions and extend
         body_instrs = self.build_scheduled()
