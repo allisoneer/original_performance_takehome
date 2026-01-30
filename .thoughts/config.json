@@ -5,6 +5,32 @@
     "context": "context",
     "references": "references"
   },
+  "thoughts_mount": {
+    "remote": "git@github.com:allisoneer/personal_thoughts.git",
+    "subpath": "projects/anthropic_takehome/thoughts",
+    "sync": "auto"
+  },
   "context_mounts": [],
-  "references": []
+  "references": [
+    {
+      "remote": "https://github.com/thesrsakabuvttchi/VLIW",
+      "description": "Python VLIW instruction scheduler with dependency graph construction, BFS-based scheduling, and RAW/WAR/WAW hazard handling - directly applicable to our slot packing problem"
+    },
+    {
+      "remote": "https://github.com/awesome-simd/awesome-simd",
+      "description": "Curated list of SIMD frameworks, optimization resources, and educational materials including Agner Fog's optimization guides"
+    },
+    {
+      "remote": "https://github.com/johnflanigan/graph-coloring-via-register-allocation",
+      "description": "Graph coloring register allocation in Python - useful if we hit scratch space limits during vectorization"
+    },
+    {
+      "remote": "https://github.com/srokicki/HybridDBT",
+      "description": "Hardware-accelerated Dynamic Binary Translation for VLIW with IR scheduler, trace building, and loop unrolling - advanced optimization patterns"
+    },
+    {
+      "remote": "https://github.com/ashvardanian/SimSIMD",
+      "description": "350+ SIMD-optimized kernels showing practical vectorization patterns, up to 200x speedups - concrete examples for hash-like operations"
+    }
+  ]
 }
