@@ -17,7 +17,9 @@ We recommend you look through problem.py next.
 """
 
 from collections import defaultdict
+from dataclasses import dataclass, field
 import random
+from typing import Optional
 import unittest
 
 from problem import (
@@ -37,6 +39,165 @@ from problem import (
 )
 
 
+@dataclass
+class Instr:
+    """Instruction with dependency tracking for scheduling."""
+
+    engine: str  # "alu", "valu", "load", "store", "flow", "debug"
+    op: tuple  # Operation tuple (opcode, dest, src1, src2, ...)
+    reads: set = field(default_factory=set)  # Scratch addresses read
+    writes: set = field(default_factory=set)  # Scratch addresses written
+    raw_deps: set = field(default_factory=set)  # Read-after-write dependencies
+    war_deps: set = field(default_factory=set)  # Write-after-read dependencies
+    waw_deps: set = field(default_factory=set)  # Write-after-write dependencies
+    priority: int = 0  # Higher = schedule earlier
+
+
+class DependencyGraph:
+    """Track RAW, WAW, WAR dependencies between instructions."""
+
+    def __init__(self):
+        self.instrs: list[Instr] = []
+        self.last_writer: dict[int, int] = {}  # addr -> instr index
+        self.last_readers: dict[int, list[int]] = {}  # addr -> list of instr indices
+
+    def add_instr(self, instr: Instr) -> int:
+        """Add instruction and compute dependencies. Returns instruction index."""
+        idx = len(self.instrs)
+        self.instrs.append(instr)
+
+        # RAW: We read something that was written
+        for addr in instr.reads:
+            if addr in self.last_writer:
+                instr.raw_deps.add(self.last_writer[addr])
+
+        # WAR: We write something that was read (readers must complete first)
+        for addr in instr.writes:
+            if addr in self.last_readers:
+                instr.war_deps.update(self.last_readers[addr])
+
+        # WAW: We write something that was written before
+        for addr in instr.writes:
+            if addr in self.last_writer:
+                instr.waw_deps.add(self.last_writer[addr])
+
+        # Update tracking tables
+        for addr in instr.writes:
+            self.last_writer[addr] = idx
+            self.last_readers[addr] = []  # Clear readers when written
+        for addr in instr.reads:
+            if addr not in self.last_readers:
+                self.last_readers[addr] = []
+            self.last_readers[addr].append(idx)
+
+        return idx
+
+
+class InstructionScheduler:
+    """Greedy list scheduler for VLIW slot packing (optimized O(n) version)."""
+
+    def __init__(self, dep_graph: DependencyGraph):
+        self.dep_graph = dep_graph
+        self.slot_limits = {
+            "alu": 12,
+            "valu": 6,
+            "load": 2,
+            "store": 2,
+            "flow": 1,
+            "debug": 64,
+        }
+
+    def schedule(self) -> list[dict]:
+        """Schedule instructions into VLIW bundles."""
+        n = len(self.dep_graph.instrs)
+        if n == 0:
+            return []
+
+        # Build reverse dependency map: who depends on each instruction
+        dependents = [[] for _ in range(n)]
+        dep_count = [0] * n  # Number of unscheduled dependencies
+
+        for idx, instr in enumerate(self.dep_graph.instrs):
+            deps = instr.raw_deps | instr.war_deps | instr.waw_deps
+            dep_count[idx] = len(deps)
+            for dep in deps:
+                dependents[dep].append(idx)
+
+        # Initial ready set: instructions with no dependencies
+        ready = [i for i in range(n) if dep_count[i] == 0]
+        scheduled_count = 0
+        bundles = []
+        current_cycle = 0
+
+        while ready or scheduled_count < n:
+            bundle = {}
+            slot_used = {engine: 0 for engine in self.slot_limits}
+
+            # Sort by priority (higher first)
+            ready.sort(key=lambda idx: -self.dep_graph.instrs[idx].priority)
+
+            # Track which instructions get scheduled this cycle
+            newly_scheduled = []
+            still_ready = []
+
+            for idx in ready:
+                instr = self.dep_graph.instrs[idx]
+                engine = instr.engine
+                if engine not in self.slot_limits:
+                    # Handle debug and other special engines
+                    if engine not in bundle:
+                        bundle[engine] = []
+                    bundle[engine].append(instr.op)
+                    newly_scheduled.append(idx)
+                elif slot_used[engine] < self.slot_limits[engine]:
+                    if engine not in bundle:
+                        bundle[engine] = []
+                    bundle[engine].append(instr.op)
+                    slot_used[engine] += 1
+                    newly_scheduled.append(idx)
+                else:
+                    still_ready.append(idx)
+
+            # Update scheduled count and unblock dependents
+            scheduled_count += len(newly_scheduled)
+            newly_ready = []
+            for idx in newly_scheduled:
+                for dep_idx in dependents[idx]:
+                    dep_count[dep_idx] -= 1
+                    if dep_count[dep_idx] == 0:
+                        newly_ready.append(dep_idx)
+
+            # Emit bundle
+            if bundle and any(k != "debug" for k in bundle):
+                bundles.append(bundle)
+                current_cycle += 1
+            elif bundle:  # debug-only
+                bundles.append(bundle)
+
+            # Update ready list
+            ready = still_ready + newly_ready
+
+            # Safety check
+            if not ready and scheduled_count < n:
+                # Find any unscheduled instruction
+                for i in range(n):
+                    if dep_count[i] >= 0 and i not in newly_scheduled:
+                        # Check if it was already scheduled
+                        found = False
+                        for b in bundles:
+                            for ops in b.values():
+                                if any(self.dep_graph.instrs[i].op == op for op in ops):
+                                    found = True
+                                    break
+                            if found:
+                                break
+                        if not found:
+                            ready.append(i)
+                            break
+
+        return bundles
+
+
 class KernelBuilder:
     def __init__(self):
         self.instrs = []
@@ -44,6 +205,7 @@ class KernelBuilder:
         self.scratch_debug = {}
         self.scratch_ptr = 0
         self.const_map = {}
+        self.dep_graph = DependencyGraph()  # For scheduled building
 
     def debug_info(self):
         return DebugInfo(scratch_map=self.scratch_debug)
@@ -58,12 +220,43 @@ class KernelBuilder:
     def add(self, engine, slot):
         self.instrs.append({engine: [slot]})
 
+    def add_instr(
+        self,
+        engine: str,
+        op: tuple,
+        reads: set = None,
+        writes: set = None,
+        priority: int = 0,
+    ):
+        """Add instruction with explicit dependency tracking."""
+        reads = reads or set()
+        writes = writes or set()
+        instr = Instr(
+            engine=engine, op=op, reads=reads, writes=writes, priority=priority
+        )
+        self.dep_graph.add_instr(instr)
+
+    def build_scheduled(self) -> list[dict]:
+        """Build instruction bundles using the scheduler."""
+        scheduler = InstructionScheduler(self.dep_graph)
+        return scheduler.schedule()
+
     def alloc_scratch(self, name=None, length=1):
         addr = self.scratch_ptr
         if name is not None:
             self.scratch[name] = addr
             self.scratch_debug[addr] = (name, length)
         self.scratch_ptr += length
+        assert self.scratch_ptr <= SCRATCH_SIZE, "Out of scratch space"
+        return addr
+
+    def alloc_vector_scratch(self, name=None):
+        """Allocate scratch space for a vector of VLEN elements."""
+        addr = self.scratch_ptr
+        if name is not None:
+            self.scratch[name] = addr
+            self.scratch_debug[addr] = (name, VLEN)
+        self.scratch_ptr += VLEN
         assert self.scratch_ptr <= SCRATCH_SIZE, "Out of scratch space"
         return addr
 
@@ -81,21 +274,124 @@ class KernelBuilder:
             slots.append(("alu", (op1, tmp1, val_hash_addr, self.scratch_const(val1))))
             slots.append(("alu", (op3, tmp2, val_hash_addr, self.scratch_const(val3))))
             slots.append(("alu", (op2, val_hash_addr, tmp1, tmp2)))
-            slots.append(("debug", ("compare", val_hash_addr, (round, i, "hash_stage", hi))))
+            slots.append(
+                ("debug", ("compare", val_hash_addr, (round, i, "hash_stage", hi)))
+            )
 
         return slots
+
+    def build_hash_scheduled(self, val_hash_addr, tmp1, tmp2, round, i):
+        """Hash computation using scheduled instructions with dependency tracking."""
+        for hi, (op1, val1, op2, op3, val3) in enumerate(HASH_STAGES):
+            const1_addr = self.scratch_const_scheduled(val1)
+            const2_addr = self.scratch_const_scheduled(val3)
+            # tmp1 = val op1 const1 (independent)
+            self.add_instr(
+                "alu",
+                (op1, tmp1, val_hash_addr, const1_addr),
+                reads={val_hash_addr, const1_addr},
+                writes={tmp1},
+            )
+            # tmp2 = val op3 const2 (independent, can run in parallel with above)
+            self.add_instr(
+                "alu",
+                (op3, tmp2, val_hash_addr, const2_addr),
+                reads={val_hash_addr, const2_addr},
+                writes={tmp2},
+            )
+            # val = tmp1 op2 tmp2 (depends on both above)
+            self.add_instr(
+                "alu",
+                (op2, val_hash_addr, tmp1, tmp2),
+                reads={tmp1, tmp2},
+                writes={val_hash_addr},
+            )
+            # debug compare
+            self.add_instr(
+                "debug",
+                ("compare", val_hash_addr, (round, i, "hash_stage", hi)),
+                reads={val_hash_addr},
+                writes=set(),
+            )
+
+    def scratch_const_scheduled(self, val, name=None):
+        """Like scratch_const but uses add_instr for scheduling."""
+        if val not in self.const_map:
+            addr = self.alloc_scratch(name)
+            self.add_instr("load", ("const", addr, val), reads=set(), writes={addr})
+            self.const_map[val] = addr
+        return self.const_map[val]
+
+    def broadcast_const_scheduled(self, val, name=None):
+        """Create a vector constant by broadcasting a scalar value."""
+        cache_key = ("vec", val)
+        if cache_key not in self.const_map:
+            scalar_addr = self.scratch_const_scheduled(val)
+            vec_addr = self.alloc_vector_scratch(name)
+            self.add_instr(
+                "valu",
+                ("vbroadcast", vec_addr, scalar_addr),
+                reads={scalar_addr},
+                writes=set(range(vec_addr, vec_addr + VLEN)),
+            )
+            self.const_map[cache_key] = vec_addr
+        return self.const_map[cache_key]
+
+    def build_hash_vectorized(self, vec_val, vec_tmp1, vec_tmp2, round_num, batch_base):
+        """Vectorized hash computation for 8 elements."""
+        for hi, (op1, val1, op2, op3, val3) in enumerate(HASH_STAGES):
+            vec_const1 = self.broadcast_const_scheduled(val1)
+            vec_const2 = self.broadcast_const_scheduled(val3)
+
+            # tmp1 = val op1 const1 (independent)
+            self.add_instr(
+                "valu",
+                (op1, vec_tmp1, vec_val, vec_const1),
+                reads=set(range(vec_val, vec_val + VLEN))
+                | set(range(vec_const1, vec_const1 + VLEN)),
+                writes=set(range(vec_tmp1, vec_tmp1 + VLEN)),
+            )
+
+            # tmp2 = val op3 const2 (independent, parallel with above)
+            self.add_instr(
+                "valu",
+                (op3, vec_tmp2, vec_val, vec_const2),
+                reads=set(range(vec_val, vec_val + VLEN))
+                | set(range(vec_const2, vec_const2 + VLEN)),
+                writes=set(range(vec_tmp2, vec_tmp2 + VLEN)),
+            )
+
+            # val = tmp1 op2 tmp2 (depends on both above)
+            self.add_instr(
+                "valu",
+                (op2, vec_val, vec_tmp1, vec_tmp2),
+                reads=set(range(vec_tmp1, vec_tmp1 + VLEN))
+                | set(range(vec_tmp2, vec_tmp2 + VLEN)),
+                writes=set(range(vec_val, vec_val + VLEN)),
+            )
+
+            # debug vcompare for all 8 elements
+            keys = tuple(
+                (round_num, batch_base + lane, "hash_stage", hi) for lane in range(VLEN)
+            )
+            self.add_instr(
+                "debug",
+                ("vcompare", vec_val, keys),
+                reads=set(range(vec_val, vec_val + VLEN)),
+                writes=set(),
+            )
 
     def build_kernel(
         self, forest_height: int, n_nodes: int, batch_size: int, rounds: int
     ):
         """
-        Like reference_kernel2 but building actual instructions.
-        Scalar implementation using only scalar ALU and load/store.
+        Vectorized kernel processing 8 batch elements per iteration.
+        Uses SIMD operations for maximum parallelism.
         """
-        tmp1 = self.alloc_scratch("tmp1")
-        tmp2 = self.alloc_scratch("tmp2")
-        tmp3 = self.alloc_scratch("tmp3")
-        # Scratch space addresses
+        # Scalar temporaries for initialization
+        tmp_scalar = self.alloc_scratch("tmp_scalar")
+
+        # Load memory layout variables
         init_vars = [
             "rounds",
             "n_nodes",
@@ -108,72 +404,270 @@ class KernelBuilder:
         for v in init_vars:
             self.alloc_scratch(v, 1)
         for i, v in enumerate(init_vars):
-            self.add("load", ("const", tmp1, i))
-            self.add("load", ("load", self.scratch[v], tmp1))
+            self.add("load", ("const", tmp_scalar, i))
+            self.add("load", ("load", self.scratch[v], tmp_scalar))
 
-        zero_const = self.scratch_const(0)
-        one_const = self.scratch_const(1)
-        two_const = self.scratch_const(2)
+        # Scalar pointers and constants
+        n_nodes_addr = self.scratch["n_nodes"]
+        inp_indices_p = self.scratch["inp_indices_p"]
+        inp_values_p = self.scratch["inp_values_p"]
+        forest_values_p = self.scratch["forest_values_p"]
 
-        # Pause instructions are matched up with yield statements in the reference
-        # kernel to let you debug at intermediate steps. The testing harness in this
-        # file requires these match up to the reference kernel's yields, but the
-        # submission harness ignores them.
+        # Vector constants
+        vec_zero = self.broadcast_const_scheduled(0)
+        vec_one = self.broadcast_const_scheduled(1)
+        vec_two = self.broadcast_const_scheduled(2)
+        vec_n_nodes = self.alloc_vector_scratch("vec_n_nodes")
+        self.add_instr(
+            "valu",
+            ("vbroadcast", vec_n_nodes, n_nodes_addr),
+            reads={n_nodes_addr},
+            writes=set(range(vec_n_nodes, vec_n_nodes + VLEN)),
+        )
+
         self.add("flow", ("pause",))
-        # Any debug engine instruction is ignored by the submission simulator
-        self.add("debug", ("comment", "Starting loop"))
+        self.add("debug", ("comment", "Starting vectorized loop"))
 
-        body = []  # array of slots
+        # Vector scratch registers
+        vec_idx = self.alloc_vector_scratch("vec_idx")
+        vec_val = self.alloc_vector_scratch("vec_val")
+        vec_node_val = self.alloc_vector_scratch("vec_node_val")
+        vec_tmp1 = self.alloc_vector_scratch("vec_tmp1")
+        vec_tmp2 = self.alloc_vector_scratch("vec_tmp2")
+        vec_tmp3 = self.alloc_vector_scratch("vec_tmp3")
 
-        # Scalar scratch registers
-        tmp_idx = self.alloc_scratch("tmp_idx")
-        tmp_val = self.alloc_scratch("tmp_val")
-        tmp_node_val = self.alloc_scratch("tmp_node_val")
-        tmp_addr = self.alloc_scratch("tmp_addr")
+        # Scalar temporaries for gather (8 address computations)
+        gather_addrs = [
+            self.alloc_scratch(f"gather_addr_{lane}") for lane in range(VLEN)
+        ]
 
-        for round in range(rounds):
-            for i in range(batch_size):
-                i_const = self.scratch_const(i)
-                # idx = mem[inp_indices_p + i]
-                body.append(("alu", ("+", tmp_addr, self.scratch["inp_indices_p"], i_const)))
-                body.append(("load", ("load", tmp_idx, tmp_addr)))
-                body.append(("debug", ("compare", tmp_idx, (round, i, "idx"))))
-                # val = mem[inp_values_p + i]
-                body.append(("alu", ("+", tmp_addr, self.scratch["inp_values_p"], i_const)))
-                body.append(("load", ("load", tmp_val, tmp_addr)))
-                body.append(("debug", ("compare", tmp_val, (round, i, "val"))))
-                # node_val = mem[forest_values_p + idx]
-                body.append(("alu", ("+", tmp_addr, self.scratch["forest_values_p"], tmp_idx)))
-                body.append(("load", ("load", tmp_node_val, tmp_addr)))
-                body.append(("debug", ("compare", tmp_node_val, (round, i, "node_val"))))
-                # val = myhash(val ^ node_val)
-                body.append(("alu", ("^", tmp_val, tmp_val, tmp_node_val)))
-                body.extend(self.build_hash(tmp_val, tmp1, tmp2, round, i))
-                body.append(("debug", ("compare", tmp_val, (round, i, "hashed_val"))))
+        # Separate base addresses to avoid WAW dependencies
+        idx_base_addr = self.alloc_scratch("idx_base_addr")
+        val_base_addr = self.alloc_scratch("val_base_addr")
+
+        for round_num in range(rounds):
+            # Process batch in chunks of VLEN (8)
+            for batch_base in range(0, batch_size, VLEN):
+                # Calculate base addresses for this chunk (compute both in parallel)
+                chunk_offset = self.scratch_const_scheduled(batch_base)
+
+                # idx_base = inp_indices_p + batch_base
+                self.add_instr(
+                    "alu",
+                    ("+", idx_base_addr, inp_indices_p, chunk_offset),
+                    reads={inp_indices_p, chunk_offset},
+                    writes={idx_base_addr},
+                )
+
+                # val_base = inp_values_p + batch_base (parallel with idx_base)
+                self.add_instr(
+                    "alu",
+                    ("+", val_base_addr, inp_values_p, chunk_offset),
+                    reads={inp_values_p, chunk_offset},
+                    writes={val_base_addr},
+                )
+
+                # Vector load indices (contiguous)
+                self.add_instr(
+                    "load",
+                    ("vload", vec_idx, idx_base_addr),
+                    reads={idx_base_addr},
+                    writes=set(range(vec_idx, vec_idx + VLEN)),
+                )
+
+                # Vector load values (contiguous, parallel with indices)
+                self.add_instr(
+                    "load",
+                    ("vload", vec_val, val_base_addr),
+                    reads={val_base_addr},
+                    writes=set(range(vec_val, vec_val + VLEN)),
+                )
+
+                # Debug compare for indices
+                idx_keys = tuple(
+                    (round_num, batch_base + lane, "idx") for lane in range(VLEN)
+                )
+                self.add_instr(
+                    "debug",
+                    ("vcompare", vec_idx, idx_keys),
+                    reads=set(range(vec_idx, vec_idx + VLEN)),
+                    writes=set(),
+                )
+
+                # Debug compare for values
+                val_keys = tuple(
+                    (round_num, batch_base + lane, "val") for lane in range(VLEN)
+                )
+                self.add_instr(
+                    "debug",
+                    ("vcompare", vec_val, val_keys),
+                    reads=set(range(vec_val, vec_val + VLEN)),
+                    writes=set(),
+                )
+
+                # GATHER: Load tree values (non-contiguous, requires 8 scalar loads)
+                # Step 1: Compute all 8 addresses
+                for lane in range(VLEN):
+                    self.add_instr(
+                        "alu",
+                        ("+", gather_addrs[lane], forest_values_p, vec_idx + lane),
+                        reads={forest_values_p, vec_idx + lane},
+                        writes={gather_addrs[lane]},
+                    )
+
+                # Step 2: Load all 8 tree values
+                for lane in range(VLEN):
+                    self.add_instr(
+                        "load",
+                        ("load", vec_node_val + lane, gather_addrs[lane]),
+                        reads={gather_addrs[lane]},
+                        writes={vec_node_val + lane},
+                    )
+
+                # Debug compare for node values
+                nv_keys = tuple(
+                    (round_num, batch_base + lane, "node_val") for lane in range(VLEN)
+                )
+                self.add_instr(
+                    "debug",
+                    ("vcompare", vec_node_val, nv_keys),
+                    reads=set(range(vec_node_val, vec_node_val + VLEN)),
+                    writes=set(),
+                )
+
+                # vec_val = vec_val ^ vec_node_val
+                self.add_instr(
+                    "valu",
+                    ("^", vec_val, vec_val, vec_node_val),
+                    reads=set(range(vec_val, vec_val + VLEN))
+                    | set(range(vec_node_val, vec_node_val + VLEN)),
+                    writes=set(range(vec_val, vec_val + VLEN)),
+                )
+
+                # Vectorized hash
+                self.build_hash_vectorized(
+                    vec_val, vec_tmp1, vec_tmp2, round_num, batch_base
+                )
+
+                # Debug compare for hashed values
+                hv_keys = tuple(
+                    (round_num, batch_base + lane, "hashed_val") for lane in range(VLEN)
+                )
+                self.add_instr(
+                    "debug",
+                    ("vcompare", vec_val, hv_keys),
+                    reads=set(range(vec_val, vec_val + VLEN)),
+                    writes=set(),
+                )
+
                 # idx = 2*idx + (1 if val % 2 == 0 else 2)
-                body.append(("alu", ("%", tmp1, tmp_val, two_const)))
-                body.append(("alu", ("==", tmp1, tmp1, zero_const)))
-                body.append(("flow", ("select", tmp3, tmp1, one_const, two_const)))
-                body.append(("alu", ("*", tmp_idx, tmp_idx, two_const)))
-                body.append(("alu", ("+", tmp_idx, tmp_idx, tmp3)))
-                body.append(("debug", ("compare", tmp_idx, (round, i, "next_idx"))))
-                # idx = 0 if idx >= n_nodes else idx
-                body.append(("alu", ("<", tmp1, tmp_idx, self.scratch["n_nodes"])))
-                body.append(("flow", ("select", tmp_idx, tmp1, tmp_idx, zero_const)))
-                body.append(("debug", ("compare", tmp_idx, (round, i, "wrapped_idx"))))
-                # mem[inp_indices_p + i] = idx
-                body.append(("alu", ("+", tmp_addr, self.scratch["inp_indices_p"], i_const)))
-                body.append(("store", ("store", tmp_addr, tmp_idx)))
-                # mem[inp_values_p + i] = val
-                body.append(("alu", ("+", tmp_addr, self.scratch["inp_values_p"], i_const)))
-                body.append(("store", ("store", tmp_addr, tmp_val)))
+                # tmp1 = val % 2
+                self.add_instr(
+                    "valu",
+                    ("%", vec_tmp1, vec_val, vec_two),
+                    reads=set(range(vec_val, vec_val + VLEN))
+                    | set(range(vec_two, vec_two + VLEN)),
+                    writes=set(range(vec_tmp1, vec_tmp1 + VLEN)),
+                )
+                # tmp1 = (val % 2 == 0)
+                self.add_instr(
+                    "valu",
+                    ("==", vec_tmp1, vec_tmp1, vec_zero),
+                    reads=set(range(vec_tmp1, vec_tmp1 + VLEN))
+                    | set(range(vec_zero, vec_zero + VLEN)),
+                    writes=set(range(vec_tmp1, vec_tmp1 + VLEN)),
+                )
+                # tmp3 = 1 if even else 2
+                self.add_instr(
+                    "flow",
+                    ("vselect", vec_tmp3, vec_tmp1, vec_one, vec_two),
+                    reads=set(range(vec_tmp1, vec_tmp1 + VLEN))
+                    | set(range(vec_one, vec_one + VLEN))
+                    | set(range(vec_two, vec_two + VLEN)),
+                    writes=set(range(vec_tmp3, vec_tmp3 + VLEN)),
+                )
+                # idx = 2 * idx
+                self.add_instr(
+                    "valu",
+                    ("*", vec_idx, vec_idx, vec_two),
+                    reads=set(range(vec_idx, vec_idx + VLEN))
+                    | set(range(vec_two, vec_two + VLEN)),
+                    writes=set(range(vec_idx, vec_idx + VLEN)),
+                )
+                # idx = idx + offset
+                self.add_instr(
+                    "valu",
+                    ("+", vec_idx, vec_idx, vec_tmp3),
+                    reads=set(range(vec_idx, vec_idx + VLEN))
+                    | set(range(vec_tmp3, vec_tmp3 + VLEN)),
+                    writes=set(range(vec_idx, vec_idx + VLEN)),
+                )
 
-        body_instrs = self.build(body)
+                # Debug compare for next_idx
+                ni_keys = tuple(
+                    (round_num, batch_base + lane, "next_idx") for lane in range(VLEN)
+                )
+                self.add_instr(
+                    "debug",
+                    ("vcompare", vec_idx, ni_keys),
+                    reads=set(range(vec_idx, vec_idx + VLEN)),
+                    writes=set(),
+                )
+
+                # Bounds check: idx = 0 if idx >= n_nodes else idx
+                self.add_instr(
+                    "valu",
+                    ("<", vec_tmp1, vec_idx, vec_n_nodes),
+                    reads=set(range(vec_idx, vec_idx + VLEN))
+                    | set(range(vec_n_nodes, vec_n_nodes + VLEN)),
+                    writes=set(range(vec_tmp1, vec_tmp1 + VLEN)),
+                )
+                self.add_instr(
+                    "flow",
+                    ("vselect", vec_idx, vec_tmp1, vec_idx, vec_zero),
+                    reads=set(range(vec_tmp1, vec_tmp1 + VLEN))
+                    | set(range(vec_idx, vec_idx + VLEN))
+                    | set(range(vec_zero, vec_zero + VLEN)),
+                    writes=set(range(vec_idx, vec_idx + VLEN)),
+                )
+
+                # Debug compare for wrapped_idx
+                wi_keys = tuple(
+                    (round_num, batch_base + lane, "wrapped_idx")
+                    for lane in range(VLEN)
+                )
+                self.add_instr(
+                    "debug",
+                    ("vcompare", vec_idx, wi_keys),
+                    reads=set(range(vec_idx, vec_idx + VLEN)),
+                    writes=set(),
+                )
+
+                # Vector store indices back (reuse idx_base_addr computed earlier)
+                self.add_instr(
+                    "store",
+                    ("vstore", idx_base_addr, vec_idx),
+                    reads={idx_base_addr} | set(range(vec_idx, vec_idx + VLEN)),
+                    writes=set(),
+                )
+
+                # Vector store values back (reuse val_base_addr computed earlier)
+                self.add_instr(
+                    "store",
+                    ("vstore", val_base_addr, vec_val),
+                    reads={val_base_addr} | set(range(vec_val, vec_val + VLEN)),
+                    writes=set(),
+                )
+
+        # Build scheduled instructions and extend
+        body_instrs = self.build_scheduled()
         self.instrs.extend(body_instrs)
         # Required to match with the yield in reference_kernel2
         self.instrs.append({"flow": [("pause",)]})
 
+
 BASELINE = 147734
+
 
 def do_kernel_test(
     forest_height: int,
