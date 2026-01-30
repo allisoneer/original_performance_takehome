@@ -1,0 +1,10 @@
+{
+  "version": "2.0",
+  "mount_dirs": {
+    "thoughts": "thoughts",
+    "context": "context",
+    "references": "references"
+  },
+  "context_mounts": [],
+  "references": []
+}
